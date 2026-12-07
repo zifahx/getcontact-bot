@@ -712,12 +712,16 @@ async function handleSearchProfile(token, chatId, rawPhone, env, replyId = null,
   }
 }
 
-function formatTagsMessage(phone, tags, maxLen = 3900) {
-  const header = [
+function formatTagsMessage(phone, tags, maxLen = 3900, quotaInfo = null) {
+  const headerLines = [
     `📱 <b>Nomor:</b> <code>${escapeHtml(phone)}</code>`,
     `🏷️ <b>Daftar Tag (${tags.length} ditemukan)</b>`,
-    `━━━━━━━━━━━━━━━━━━`,
-  ].join("\n");
+  ];
+  if (quotaInfo) {
+    headerLines.push(quotaInfo);
+  }
+  headerLines.push(`━━━━━━━━━━━━━━━━━━`);
+  const header = headerLines.join("\n");
 
   if (!tags.length) {
     return `${header}\n<i>Belum ada tag yang tersimpan untuk nomor ini.</i>`;
@@ -767,15 +771,18 @@ async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, ed
   try {
     let creds = await getActiveCreds(env);
     let res;
+    let quotaInfo;
 
     try {
       res = await gtcCall("/v2.8/number-detail", { countryCode: COUNTRY, phoneNumber: phone, source: "profile", token: creds.token }, creds, env);
+      quotaInfo = formatQuotaInfo(res.result?.subscriptionInfo) || (await getQuotaSummary(creds, env));
     } catch (err) {
       if (isRotatableError(err)) {
         const nextCreds = await rotateToNextAccount(env, creds.name, err.message);
         if (nextCreds) {
           creds = nextCreds;
           res = await gtcCall("/v2.8/number-detail", { countryCode: COUNTRY, phoneNumber: phone, source: "profile", token: creds.token }, creds, env);
+          quotaInfo = formatQuotaInfo(res.result?.subscriptionInfo) || (await getQuotaSummary(creds, env));
         } else {
           throw err;
         }
@@ -797,7 +804,7 @@ async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, ed
       ],
     };
 
-    const text = formatTagsMessage(phone, tags, 3900);
+    const text = formatTagsMessage(phone, tags, 3900, quotaInfo);
 
     if (inlineMsgId) {
       await tgEditMessage(token, null, null, text, { reply_markup: replyMarkup, inline_message_id: inlineMsgId });
