@@ -71,27 +71,63 @@ function escapeHtml(text) {
 }
 
 // ==========================================
-// KV STORAGE HELPER (Dengan Memory Fallback)
+// KV STORAGE HELPER (Dengan Memory Cache & Fallback Anti-Crash)
 // ==========================================
+let kvLimitReached = false;
+const CACHEABLE_KV_KEYS = new Set([
+  "bot:info",
+  "config:accounts",
+  "assets:qris_file_id",
+  "assets:qris_text",
+  "broadcast:users",
+]);
+
+function isKvLimitError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return msg.includes("limit") || msg.includes("quota");
+}
+
 async function kvGet(env, key, type = "text") {
-  if (env.GTC_KV) {
-    return await env.GTC_KV.get(key, type);
+  if (CACHEABLE_KV_KEYS.has(key) && MEM_STORE.has(key)) {
+    return MEM_STORE.get(key);
   }
-  return MEM_STORE.get(key) || null;
+  if (env.GTC_KV && !kvLimitReached) {
+    try {
+      const val = await env.GTC_KV.get(key, type);
+      if (val !== null && val !== undefined && CACHEABLE_KV_KEYS.has(key)) {
+        MEM_STORE.set(key, val);
+      }
+      return val;
+    } catch (e) {
+      if (isKvLimitError(e)) kvLimitReached = true;
+      console.error("KV get error (fallback to memory):", e?.message || e);
+    }
+  }
+  return MEM_STORE.get(key) ?? null;
 }
 
 async function kvPut(env, key, val, options = {}) {
-  if (env.GTC_KV) {
-    return await env.GTC_KV.put(key, val, options);
-  }
   MEM_STORE.set(key, val);
+  if (env.GTC_KV && !kvLimitReached) {
+    try {
+      await env.GTC_KV.put(key, val, options);
+    } catch (e) {
+      if (isKvLimitError(e)) kvLimitReached = true;
+      console.error("KV put error (saved to memory):", e?.message || e);
+    }
+  }
 }
 
 async function kvDelete(env, key) {
-  if (env.GTC_KV) {
-    return await env.GTC_KV.delete(key);
-  }
   MEM_STORE.delete(key);
+  if (env.GTC_KV && !kvLimitReached) {
+    try {
+      await env.GTC_KV.delete(key);
+    } catch (e) {
+      if (isKvLimitError(e)) kvLimitReached = true;
+      console.error("KV delete error:", e?.message || e);
+    }
+  }
 }
 
 // ==========================================
@@ -372,65 +408,19 @@ async function getBroadcastUsers(env) {
   return [];
 }
 
-async function recordStats(env, type, chatId = null, userId = null, chatType = "private") {
-  try {
-    // 1. Catat user unik & simpan ke daftar broadcast jika private chat
-    if (userId) {
-      const uKey = `user:${userId}`;
-      const exists = await kvGet(env, uKey);
-      if (!exists) {
-        await kvPut(env, uKey, String(Date.now()));
-        const count = parseInt((await kvGet(env, "stats:total_users")) || "0", 10);
-        await kvPut(env, "stats:total_users", String(count + 1));
-      }
-    }
-    if (chatId && chatType === "private" && chatId !== "guest") {
-      await addBroadcastUser(env, chatId);
-    }
-
-    // 2. Catat grup unik (Guest Mode)
-    if (chatId && (chatType === "group" || chatType === "supergroup" || chatType === "channel")) {
-      const gKey = `group:${chatId}`;
-      const exists = await kvGet(env, gKey);
-      if (!exists) {
-        await kvPut(env, gKey, String(Date.now()));
-        const count = parseInt((await kvGet(env, "stats:total_groups")) || "0", 10);
-        await kvPut(env, "stats:total_groups", String(count + 1));
-      }
-    }
-
-    // 3. Catat counter event
-    if (type) {
-      const sKey = `stats:${type}`;
-      const count = parseInt((await kvGet(env, sKey)) || "0", 10);
-      await kvPut(env, sKey, String(count + 1));
-    }
-  } catch (e) {
-    console.error("Gagal mencatat statistik:", e);
-  }
-}
-
 async function handleStats(token, chatId, env, replyId = null, editMsgId = null, inlineMsgId = null) {
   if (chatId && chatId !== "guest") {
     await tgSendTyping(token, chatId);
   }
   try {
     const [
-      totalUsers,
-      totalGroups,
-      totalSearches,
-      totalTags,
-      totalCaptchas,
+      broadcastUsers,
       creds,
       store,
       qrisFileId,
       qrisText,
     ] = await Promise.all([
-      kvGet(env, "stats:total_users"),
-      kvGet(env, "stats:total_groups"),
-      kvGet(env, "stats:total_searches"),
-      kvGet(env, "stats:total_tags"),
-      kvGet(env, "stats:total_captchas"),
+      getBroadcastUsers(env),
       getActiveCreds(env),
       loadAccountStore(env),
       kvGet(env, "assets:qris_file_id"),
@@ -459,15 +449,14 @@ async function handleStats(token, chatId, env, replyId = null, editMsgId = null,
 
     const qrisStatus = qrisFileId ? "✅ Terpasang" : "❌ Belum diatur";
     const noteStr = qrisText ? `\n📝 <b>Catatan QRIS:</b> <i>${escapeHtml(qrisText)}</i>` : "";
+    const kvStatus = kvLimitReached ? "⚠️ Limit Harian Tercapai (Mode Memory)" : "✅ Normal";
 
     const text = [
       `📊 <b>Statistik Bot GetContact (Admin)</b>`,
       `━━━━━━━━━━━━━━━━━━`,
-      `👥 <b>Total Pengguna Unik:</b> <code>${parseInt(totalUsers || "0", 10).toLocaleString()}</code> user`,
-      `👥 <b>Total Grup (Guest Mode):</b> <code>${parseInt(totalGroups || "0", 10).toLocaleString()}</code> grup`,
-      `🔍 <b>Pencarian Profil:</b> <code>${parseInt(totalSearches || "0", 10).toLocaleString()}</code> kali`,
-      `🏷️ <b>Pencarian Tag:</b> <code>${parseInt(totalTags || "0", 10).toLocaleString()}</code> kali`,
-      `🔓 <b>Captcha Terpecahkan:</b> <code>${parseInt(totalCaptchas || "0", 10).toLocaleString()}</code> kali`,
+      `👥 <b>Pengguna Broadcast:</b> <code>${broadcastUsers.length.toLocaleString()}</code> user`,
+      `💾 <b>Status KV:</b> ${kvStatus}`,
+      `<i>(Pencatatan statistik harian di KV dinonaktifkan agar hemat kuota)</i>`,
       ``,
       `⚡ <b>Akun GetContact Aktif</b>`,
       `━━━━━━━━━━━━━━━━━━`,
@@ -642,7 +631,6 @@ async function handleSearchProfile(token, chatId, rawPhone, env, replyId = null,
   if (chatId && chatId !== "guest") {
     await tgSendTyping(token, chatId);
   }
-  await recordStats(env, "total_searches");
 
   try {
     let creds = await getActiveCreds(env);
@@ -775,7 +763,6 @@ async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, ed
   if (chatId && chatId !== "guest") {
     await tgSendTyping(token, chatId);
   }
-  await recordStats(env, "total_tags");
 
   try {
     let creds = await getActiveCreds(env);
@@ -969,7 +956,6 @@ async function verifyCaptchaAnswer(token, chatId, answer, env, msgId) {
     await kvDelete(env, `pending_captcha:${chatId}`);
 
     if (res.meta?.httpStatusCode === 200) {
-      await recordStats(env, "total_captchas");
       await tgSendMessage(
         token,
         chatId,
@@ -1247,15 +1233,12 @@ export default {
     const userId = msg.from?.id || msg.guest_bot_caller_user?.id;
     const text = (msg.text || msg.caption || "").trim();
 
-    // Catat statistik pengguna & grup (Guest Mode)
-    await recordStats(env, null, chatId, userId, chatType);
-
     // ----------------------------------------------------
     // MENANGANI UPLOAD FOTO QRIS OLEH ADMIN
     // ----------------------------------------------------
-    if (msg.photo && msg.photo.length > 0) {
+    if (msg.photo && msg.photo.length > 0 && isAdminUser(userId, env)) {
       const isPendingQris = await kvGet(env, `pending_qris:${chatId}`);
-      if (isPendingQris && isAdminUser(userId, env)) {
+      if (isPendingQris) {
         // Ambil foto kualitas terbaik (elemen terakhir)
         const photo = msg.photo[msg.photo.length - 1];
         await kvPut(env, "assets:qris_file_id", photo.file_id);
@@ -1279,16 +1262,21 @@ export default {
     // ----------------------------------------------------
     // MENANGANI JAWABAN CAPTCHA DARI USER / ADMIN
     // ----------------------------------------------------
-    const isPendingCaptcha = await kvGet(env, `pending_captcha:${chatId}`);
-    if (isPendingCaptcha && !text.startsWith("/")) {
-      await verifyCaptchaAnswer(token, chatId, text, env, msg.message_id);
-      return new Response("OK");
+    if (!text.startsWith("/") && (isPrivate || MEM_STORE.has(`pending_captcha:${chatId}`))) {
+      const isPendingCaptcha = await kvGet(env, `pending_captcha:${chatId}`);
+      if (isPendingCaptcha) {
+        await verifyCaptchaAnswer(token, chatId, text, env, msg.message_id);
+        return new Response("OK");
+      }
     }
 
     // ----------------------------------------------------
     // PERINTAH: /start & /help
     // ----------------------------------------------------
     if (text === "/start" || text === "/help" || text.startsWith("/start@") || text.startsWith("/help@")) {
+      if (isPrivate) {
+        await addBroadcastUser(env, chatId);
+      }
       const botInfo = await getBotInfo(token, env);
       const bTag = botInfo?.username ? `@${botInfo.username}` : "@namabot";
       const welcomeParts = [
