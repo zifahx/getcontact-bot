@@ -27,6 +27,47 @@ const COUNTRY = "id";
 // Penyimpanan in-memory fallback jika KV belum dipasang
 const MEM_STORE = new Map();
 
+// Cache hasil tags sementara di memori (Opsi 3) untuk menghemat kuota numberDetail
+const TAGS_CACHE = new Map(); // phone -> { tags, quotaInfo, cachedAt }
+const TAGS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 menit
+const TAGS_CACHE_MAX_SIZE = 200;
+
+// Pelacak akun yang kuota tag-nya sedang habis (Opsi 2) agar tidak mengganggu akun profil aktif
+const TAG_LIMIT_ACCOUNTS = new Map(); // accountName -> expiresAt
+const TAG_LIMIT_COOLDOWN_MS = 10 * 60 * 1000; // 10 menit
+
+function getCachedTags(phone) {
+  const entry = TAGS_CACHE.get(phone);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > TAGS_CACHE_TTL_MS) {
+    TAGS_CACHE.delete(phone);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedTags(phone, tags, quotaInfo) {
+  if (TAGS_CACHE.size >= TAGS_CACHE_MAX_SIZE) {
+    const oldestKey = TAGS_CACHE.keys().next().value;
+    if (oldestKey) TAGS_CACHE.delete(oldestKey);
+  }
+  TAGS_CACHE.set(phone, { tags, quotaInfo, cachedAt: Date.now() });
+}
+
+function isAccountTagLimited(name) {
+  const exp = TAG_LIMIT_ACCOUNTS.get(name);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    TAG_LIMIT_ACCOUNTS.delete(name);
+    return false;
+  }
+  return true;
+}
+
+function markAccountTagLimited(name) {
+  TAG_LIMIT_ACCOUNTS.set(name, Date.now() + TAG_LIMIT_COOLDOWN_MS);
+}
+
 // ==========================================
 // FUNGSI KRIPTOGRAFI (Pure Standalone JS AES-256-ECB & Native WebCrypto HMAC)
 // ==========================================
@@ -547,28 +588,76 @@ async function saveAccountStore(env, store) {
   await kvPut(env, "config:accounts", JSON.stringify(store));
 }
 
-// Memeriksa apakah error memicu rotasi akun otomatis:
-// 403021 = maximum query limit (kuota habis)
-// 403023 = maximum usage limit (batas penggunaan akun tercapai)
-// 403001 = Authentication failed (token invalid / kedaluwarsa)
-function isRotatableError(err) {
+function isAuthError(err) {
+  if (!err) return false;
+  const code = String(err.errorCode || "");
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    code === "403001" ||
+    msg.includes("403001") ||
+    msg.includes("authentication failed") ||
+    msg.includes("auth failed")
+  );
+}
+
+function isLimitError(err) {
   if (!err) return false;
   const code = String(err.errorCode || "");
   const msg = String(err.message || "").toLowerCase();
   return (
     code === "403021" ||
     code === "403023" ||
-    code === "403001" ||
     msg.includes("403021") ||
     msg.includes("403023") ||
-    msg.includes("403001") ||
     msg.includes("maximum query limit") ||
     msg.includes("query limit") ||
     msg.includes("maximum usage limit") ||
-    msg.includes("usage limit") ||
-    msg.includes("authentication failed") ||
-    msg.includes("auth failed")
+    msg.includes("usage limit")
   );
+}
+
+// Memeriksa apakah error memicu rotasi akun otomatis:
+// 403021 = maximum query limit (kuota habis)
+// 403023 = maximum usage limit (batas penggunaan akun tercapai)
+// 403001 = Authentication failed (token invalid / kedaluwarsa)
+function isRotatableError(err) {
+  return isLimitError(err) || isAuthError(err);
+}
+
+// Ambil seluruh daftar akun yang tersedia (dimulai dari akun prioritas)
+async function getAllAccounts(env, preferredName = null) {
+  const store = await loadAccountStore(env);
+  const map = new Map();
+
+  if (env.GTC_TOKEN) {
+    map.set("default", {
+      name: "default",
+      token: env.GTC_TOKEN,
+      finalKey: env.GTC_FINAL_KEY,
+      clientDeviceId: env.GTC_DEVICE_ID,
+    });
+  }
+
+  for (const [name, acc] of Object.entries(store.accounts || {})) {
+    if (acc && acc.token) {
+      map.set(name, { name, ...acc });
+    }
+  }
+
+  const ordered = [];
+  const first = preferredName || store.active || "default";
+  if (map.has(first)) {
+    ordered.push(map.get(first));
+    map.delete(first);
+  }
+  if (store.active && map.has(store.active)) {
+    ordered.push(map.get(store.active));
+    map.delete(store.active);
+  }
+  for (const acc of map.values()) {
+    ordered.push(acc);
+  }
+  return { ordered, store };
 }
 
 // Rotasi akun otomatis saat terkena limit 403021 atau autentikasi kedaluwarsa 403001
@@ -772,7 +861,7 @@ function formatTagsMessage(phone, tags, maxLen = 3900, quotaInfo = null) {
   return `${header}\n${preStart}${body}${preEnd}`;
 }
 
-async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, editMsgId = null, inlineMsgId = null, ownerId = null, guestQueryId = null) {
+async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, editMsgId = null, inlineMsgId = null, ownerId = null, guestQueryId = null, forceRefresh = false) {
   const phone = normalizePhone(rawPhone);
   if (!phone || phone.length < 8) return;
 
@@ -780,41 +869,97 @@ async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, ed
     await tgSendTyping(token, chatId);
   }
 
-  try {
-    let creds = await getActiveCreds(env);
-    let res;
-    let quotaInfo;
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: `👤 Lihat Profil`, callback_data: `profile:${phone}${ownerId ? `:${ownerId}` : ""}` },
+        { text: `🔄 Refresh Tags`, callback_data: `tags_refresh:${phone}${ownerId ? `:${ownerId}` : ""}` },
+      ],
+      [
+        { text: `☕ Donasi`, callback_data: `donate` },
+      ],
+    ],
+  };
 
-    try {
-      res = await gtcCall("/v2.8/number-detail", { countryCode: COUNTRY, phoneNumber: phone, source: "profile", token: creds.token }, creds, env);
-      quotaInfo = formatQuotaInfo(res.result?.subscriptionInfo) || (await getQuotaSummary(creds, env));
-    } catch (err) {
-      if (isRotatableError(err)) {
-        const nextCreds = await rotateToNextAccount(env, creds.name, err.message);
-        if (nextCreds) {
-          creds = nextCreds;
-          res = await gtcCall("/v2.8/number-detail", { countryCode: COUNTRY, phoneNumber: phone, source: "profile", token: creds.token }, creds, env);
-          quotaInfo = formatQuotaInfo(res.result?.subscriptionInfo) || (await getQuotaSummary(creds, env));
-        } else {
-          throw err;
-        }
+  // Opsi 3: Gunakan cache memori jika tersedia dan bukan permintaan refresh paksa
+  if (!forceRefresh) {
+    const cached = getCachedTags(phone);
+    if (cached) {
+      const cachedQuota = cached.quotaInfo ? `${cached.quotaInfo} <i>(cache)</i>` : null;
+      const text = formatTagsMessage(phone, cached.tags, 3900, cachedQuota);
+      if (inlineMsgId) {
+        await tgEditMessage(token, null, null, text, { reply_markup: replyMarkup, inline_message_id: inlineMsgId });
+      } else if (editMsgId) {
+        await tgEditMessage(token, chatId, editMsgId, text, { reply_markup: replyMarkup });
       } else {
+        await tgSendMessage(token, chatId, text, {
+          reply_to_message_id: replyId,
+          reply_markup: replyMarkup,
+          guest_query_id: guestQueryId,
+        });
+      }
+      return;
+    }
+  }
+
+  try {
+    // Opsi 2: Pemisahan akun Profil vs Tags — prioritaskan akun khusus tags (store.tagsActive)
+    // dan akun yang belum terkena limit tag, tanpa mengubah akun aktif untuk pencarian profil.
+    const storePre = await loadAccountStore(env);
+    const preferredTagAcc = storePre.tagsActive || storePre.active || "default";
+    const { ordered } = await getAllAccounts(env, preferredTagAcc);
+
+    const healthyCandidates = ordered.filter((a) => !isAccountTagLimited(a.name));
+    const limitedCandidates = ordered.filter((a) => isAccountTagLimited(a.name));
+    const candidates = [...healthyCandidates, ...limitedCandidates];
+
+    let res = null;
+    let usedCreds = null;
+    let lastErr = null;
+
+    for (const candidate of candidates) {
+      try {
+        res = await gtcCall(
+          "/v2.8/number-detail",
+          { countryCode: COUNTRY, phoneNumber: phone, source: "profile", token: candidate.token },
+          candidate,
+          env
+        );
+        usedCreds = candidate;
+        // Jika kuota tag akun ini masih > 0, bersihkan status limit
+        const remTags = res.result?.subscriptionInfo?.usage?.numberDetail?.remainingCount;
+        if (typeof remTags === "number" && remTags <= 0) {
+          markAccountTagLimited(candidate.name);
+        } else {
+          TAG_LIMIT_ACCOUNTS.delete(candidate.name);
+        }
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (isLimitError(err)) {
+          // Tandai akun ini sedang limit tag, lalu coba akun cadangan berikutnya
+          // (tidak mengubah store.active agar kuota pencarian profil tetap memakai akun utama)
+          markAccountTagLimited(candidate.name);
+          continue;
+        }
+        if (isAuthError(err)) {
+          // Token mati/kedaluwarsa: rotasi akun aktif dan lanjut coba kandidat berikutnya
+          await rotateToNextAccount(env, candidate.name, err.message);
+          continue;
+        }
         throw err;
       }
     }
 
+    if (!res) {
+      throw lastErr || new Error("Tidak ada akun GetContact yang tersedia.");
+    }
+
+    const quotaInfo = formatQuotaInfo(res.result?.subscriptionInfo) || (await getQuotaSummary(usedCreds, env));
     const tags = res.result?.tags || [];
-    const replyMarkup = {
-      inline_keyboard: [
-        [
-          { text: `👤 Lihat Profil`, callback_data: `profile:${phone}${ownerId ? `:${ownerId}` : ""}` },
-          { text: `🔄 Refresh Tags`, callback_data: `tags:${phone}${ownerId ? `:${ownerId}` : ""}` },
-        ],
-        [
-          { text: `☕ Donasi`, callback_data: `donate` },
-        ],
-      ],
-    };
+
+    // Simpan hasil ke cache memori sementara (Opsi 3)
+    setCachedTags(phone, tags, quotaInfo);
 
     const text = formatTagsMessage(phone, tags, 3900, quotaInfo);
 
@@ -1246,7 +1391,7 @@ export default {
         return new Response("OK");
       } else {
         const [action, phone, ownerId] = data.split(":");
-        if (action === "tags" || action === "profile") {
+        if (action === "tags" || action === "tags_refresh" || action === "profile") {
           // Batasi tombol hanya untuk pemanggil / pencari nomor ini
           if (ownerId && String(ownerId) !== String(cb.from?.id)) {
             await tgAnswerCallback(
@@ -1259,7 +1404,10 @@ export default {
           }
           if (action === "tags") {
             await tgAnswerCallback(token, cb.id, "Mengambil daftar tag...");
-            await handleSearchTags(token, chatId, phone, env, null, msgId, inlineMsgId, ownerId);
+            await handleSearchTags(token, chatId, phone, env, null, msgId, inlineMsgId, ownerId, null, false);
+          } else if (action === "tags_refresh") {
+            await tgAnswerCallback(token, cb.id, "Memperbarui daftar tag...");
+            await handleSearchTags(token, chatId, phone, env, null, msgId, inlineMsgId, ownerId, null, true);
           } else if (action === "profile") {
             await tgAnswerCallback(token, cb.id, "Mengambil profil...");
             await handleSearchProfile(token, chatId, phone, env, null, msgId, null, inlineMsgId, ownerId);
@@ -1380,12 +1528,14 @@ export default {
         `• <code>/accounts</code> atau <code>/listacc</code>`,
         `  <i>Melihat semua akun tersimpan dan akun yang sedang aktif.</i>`,
         `• <code>/useacc &lt;nama_akun&gt;</code>`,
-        `  <i>Beralih ke akun tertentu secara manual.</i>`,
+        `  <i>Beralih ke akun utama (profil) secara manual.</i>`,
+        `• <code>/usetagacc &lt;nama_akun|auto&gt;</code>`,
+        `  <i>Atur akun khusus untuk Lihat Tags (atau auto agar ikut akun aktif & fallback otomatis).</i>`,
         `• <code>/addacc &lt;nama&gt; &lt;token&gt; &lt;finalKey&gt; &lt;deviceId&gt;</code>`,
         `  <i>Mendaftarkan akun GetContact baru ke database KV.</i>`,
         `• <code>/delacc &lt;nama_akun&gt;</code>`,
         `  <i>Menghapus akun cadangan dari daftar.</i>`,
-        `  <i>(Catatan: Bot otomatis merotasi akun jika akun aktif terkena limit 403021 atau autentikasi kedaluwarsa 403001).</i>`,
+        `  <i>(Catatan: Bot otomatis fallback ke akun cadangan saat terkena limit 403021/403023 atau autentikasi kedaluwarsa 403001).</i>`,
         ``,
         `📢 <b>Pengumuman & Siaran:</b>`,
         `• <code>/bc &lt;pesan&gt;</code> atau <code>/broadcast &lt;pesan&gt;</code>`,
@@ -1451,13 +1601,14 @@ export default {
       const accList = Object.entries(store.accounts || {});
 
       const items = [
-        `* <code>default</code> (Dari Environment Variables)${store.active === "default" ? " <b>[AKTIF]</b>" : ""}`,
+        `* <code>default</code> (Dari Environment Variables)${store.active === "default" ? " <b>[PROFIL]</b>" : ""}${store.tagsActive === "default" ? " <b>[TAGS]</b>" : ""}`,
       ];
 
       for (const [name, acc] of accList) {
-        const isAct = store.active === name ? " <b>[AKTIF]</b>" : "";
+        const isAct = store.active === name ? " <b>[PROFIL]</b>" : "";
+        const isTag = store.tagsActive === name ? " <b>[TAGS]</b>" : "";
         const desc = acc.description ? ` (${escapeHtml(acc.description)})` : "";
-        items.push(`• <code>${escapeHtml(name)}</code>${desc}${isAct}`);
+        items.push(`• <code>${escapeHtml(name)}</code>${desc}${isAct}${isTag}`);
       }
 
       const reply = [
@@ -1466,12 +1617,42 @@ export default {
         ...items,
         ``,
         `💡 <b>Perintah Kelola:</b>`,
-        `• <code>/useacc &lt;nama&gt;</code> : Ganti akun aktif`,
+        `• <code>/useacc &lt;nama&gt;</code> : Ganti akun aktif (profil)`,
+        `• <code>/usetagacc &lt;nama|auto&gt;</code> : Atur akun khusus Lihat Tags`,
         `• <code>/addacc &lt;nama&gt; &lt;token&gt; &lt;finalKey&gt; &lt;deviceId&gt;</code>`,
         `• <code>/delacc &lt;nama&gt;</code> : Hapus akun`,
       ].join("\n");
 
       await tgSendMessage(token, chatId, reply, { reply_to_message_id: msg.message_id });
+      return new Response("OK");
+    }
+
+    // ----------------------------------------------------
+    // PERINTAH ADMIN: /usetagacc <nama|auto> (Atur akun khusus Tags)
+    // ----------------------------------------------------
+    if (text.startsWith("/usetagacc")) {
+      if (!isAdminUser(userId, env)) return new Response("OK");
+
+      const name = text.replace("/usetagacc", "").trim();
+      const store = await loadAccountStore(env);
+
+      if (!name || name.toLowerCase() === "auto") {
+        delete store.tagsActive;
+        await saveAccountStore(env, store);
+        await tgSendMessage(token, chatId, `✅ Akun Lihat Tags diatur ke mode <b>Otomatis</b> (ikut akun aktif + fallback cadangan).`);
+        return new Response("OK");
+      }
+
+      if (name !== "default" && !store.accounts?.[name]) {
+        await tgSendMessage(token, chatId, `❌ Akun <code>${escapeHtml(name)}</code> tidak ditemukan.`);
+        return new Response("OK");
+      }
+
+      store.tagsActive = name;
+      await saveAccountStore(env, store);
+      TAG_LIMIT_ACCOUNTS.delete(name);
+
+      await tgSendMessage(token, chatId, `✅ Akun khusus Lihat Tags berhasil diatur ke: <b>${escapeHtml(name)}</b>`);
       return new Response("OK");
     }
 
@@ -1543,6 +1724,8 @@ export default {
 
       delete store.accounts[name];
       if (store.active === name) store.active = "default";
+      if (store.tagsActive === name) delete store.tagsActive;
+      TAG_LIMIT_ACCOUNTS.delete(name);
       await saveAccountStore(env, store);
 
       await tgSendMessage(token, chatId, `🗑️ Akun <b>${escapeHtml(name)}</b> berhasil dihapus.`);
