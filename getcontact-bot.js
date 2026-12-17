@@ -70,6 +70,13 @@ function escapeHtml(text) {
     .replace(/>/g, "&gt;");
 }
 
+function sanitizeErrorMessage(msg) {
+  return String(msg || "")
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[disembunyikan]")
+    .replace(/\b[a-f0-9]{32,}\b/gi, "[disembunyikan]")
+    .replace(/\+?\d{10,15}/g, "[disembunyikan]");
+}
+
 // ==========================================
 // KV STORAGE HELPER (Dengan Memory Cache & Fallback Anti-Crash)
 // ==========================================
@@ -444,7 +451,7 @@ async function handleStats(token, chatId, env, replyId = null, editMsgId = null,
       quotaLine2 = `🏷️ <b>Sisa Kuota Tag:</b> <code>${nd.remainingCount ?? "?"} / ${nd.limit ?? "?"}</code>`;
       resetLine = `📅 <b>Reset Kuota:</b> <code>${renewDate}</code>`;
     } catch (e) {
-      quotaLine1 = `🔍 <b>Sisa Kuota:</b> <i>Gagal dicek (${escapeHtml(e.message)})</i>`;
+      quotaLine1 = `🔍 <b>Sisa Kuota:</b> <i>Gagal dicek (${escapeHtml(sanitizeErrorMessage(e.message))})</i>`;
     }
 
     const qrisStatus = qrisFileId ? "✅ Terpasang" : "❌ Belum diatur";
@@ -487,7 +494,7 @@ async function handleStats(token, chatId, env, replyId = null, editMsgId = null,
       });
     }
   } catch (err) {
-    const errMsg = `❌ <b>Gagal memuat statistik:</b> ${escapeHtml(err.message)}`;
+    const errMsg = `❌ <b>Gagal memuat statistik:</b> ${escapeHtml(sanitizeErrorMessage(err.message))}`;
     if (inlineMsgId) await tgEditMessage(token, null, null, errMsg, { inline_message_id: inlineMsgId });
     else if (editMsgId) await tgEditMessage(token, chatId, editMsgId, errMsg);
     else await tgSendMessage(token, chatId, errMsg, { reply_to_message_id: replyId });
@@ -542,6 +549,7 @@ async function saveAccountStore(env, store) {
 
 // Memeriksa apakah error memicu rotasi akun otomatis:
 // 403021 = maximum query limit (kuota habis)
+// 403023 = maximum usage limit (batas penggunaan akun tercapai)
 // 403001 = Authentication failed (token invalid / kedaluwarsa)
 function isRotatableError(err) {
   if (!err) return false;
@@ -549,11 +557,15 @@ function isRotatableError(err) {
   const msg = String(err.message || "").toLowerCase();
   return (
     code === "403021" ||
+    code === "403023" ||
     code === "403001" ||
     msg.includes("403021") ||
+    msg.includes("403023") ||
     msg.includes("403001") ||
     msg.includes("maximum query limit") ||
     msg.includes("query limit") ||
+    msg.includes("maximum usage limit") ||
+    msg.includes("usage limit") ||
     msg.includes("authentication failed") ||
     msg.includes("auth failed")
   );
@@ -601,7 +613,7 @@ async function rotateToNextAccount(env, failedAccountName, reason = "") {
   const adminChatId = env.ADMIN_CHAT_ID;
   const botToken = env.TELEGRAM_BOT_TOKEN;
   if (adminChatId && botToken) {
-    const reasonText = reason || "Limit Kuota (403021) / Autentikasi Gagal (403001)";
+    const reasonText = sanitizeErrorMessage(reason) || "Limit Kuota (403021/403023) / Autentikasi Gagal (403001)";
     const alertMsg = [
       `⚠️ <b>Notifikasi Rotasi Akun Otomatis</b>`,
       `━━━━━━━━━━━━━━━━━━`,
@@ -832,17 +844,27 @@ async function handleSearchTags(token, chatId, rawPhone, env, replyId = null, ed
 }
 
 async function handleSearchError(token, chatId, err, replyId, editMsgId, guestQueryId = null, inlineMsgId = null, searchType = "profile") {
-  let errText = `❌ <b>Gagal:</b> ${escapeHtml(err.message)}`;
-  let replyMarkup = undefined;
+  console.error("Search error:", err?.errorCode || "", err?.message || err);
 
   const msgLower = (err.message || "").toLowerCase();
   const code = String(err.errorCode || "");
+  const codeSuffix = code ? ` (Code: ${escapeHtml(code)})` : "";
+
+  // Default pesan aman tanpa membocorkan info sensitif (email, token, dll) dari API upstream
+  let errText = `❌ <b>Gagal:</b> Layanan sedang mengalami kendala teknis${codeSuffix}. Silakan coba beberapa saat lagi.`;
+  let replyMarkup = undefined;
 
   const isQueryLimit =
     code === "403021" ||
     msgLower.includes("403021") ||
     msgLower.includes("maximum query limit") ||
     msgLower.includes("query limit");
+
+  const isUsageLimit =
+    code === "403023" ||
+    msgLower.includes("403023") ||
+    msgLower.includes("maximum usage limit") ||
+    msgLower.includes("usage limit");
 
   const isAuthFailed =
     code === "403001" ||
@@ -855,6 +877,14 @@ async function handleSearchError(token, chatId, err, replyId, editMsgId, guestQu
   } else if (err.isCaptcha) {
     errText = `⚠️ <b>Akun Terkena Pembatasan (Captcha)</b>\n\nAkun GetContact saat ini membutuhkan penyelesaian Captcha untuk membuka blokir. Tekan tombol di bawah untuk verifikasi.`;
     replyMarkup = { inline_keyboard: [[{ text: `🔓 Selesaikan Captcha Sekarang`, callback_data: `captcha` }]] };
+  } else if (isUsageLimit) {
+    errText = [
+      `⚠️ <b>Batas Penggunaan Layanan Tercapai${codeSuffix}</b>`,
+      `━━━━━━━━━━━━━━━━━━`,
+      `Layanan GetContact saat ini telah mencapai batas penggunaan maksimum.`,
+      ``,
+      `💡 <i>Silakan coba beberapa saat lagi selagi sistem diperbarui oleh Admin.</i>`,
+    ].join("\n");
   } else if (isQueryLimit) {
     if (searchType === "profile") {
       errText = [
@@ -945,7 +975,13 @@ async function startCaptchaFlow(token, chatId, env) {
 
     await tgSendPhoto(token, chatId, imgBytes, caption, { reply_markup: replyMarkup });
   } catch (err) {
-    await tgSendMessage(token, chatId, `❌ Gagal mengambil captcha: ${escapeHtml(err.message)}`);
+    console.error("Start captcha error:", err?.message || err);
+    const codeSuffix = err?.errorCode ? ` (Code: ${escapeHtml(err.errorCode)})` : "";
+    await tgSendMessage(
+      token,
+      chatId,
+      `❌ Gagal mengambil captcha${codeSuffix}. Silakan coba beberapa saat lagi.`
+    );
   }
 }
 
@@ -978,9 +1014,14 @@ async function verifyCaptchaAnswer(token, chatId, answer, env, msgId) {
       );
     }
   } catch (err) {
-    await tgSendMessage(token, chatId, `❌ Gagal memverifikasi captcha: ${escapeHtml(err.message)}`, {
-      reply_to_message_id: msgId,
-    });
+    console.error("Verify captcha error:", err?.message || err);
+    const codeSuffix = err?.errorCode ? ` (Code: ${escapeHtml(err.errorCode)})` : "";
+    await tgSendMessage(
+      token,
+      chatId,
+      `❌ Gagal memverifikasi captcha${codeSuffix}. Silakan coba kirim ulang kode atau refresh gambar.`,
+      { reply_to_message_id: msgId }
+    );
   }
 }
 
